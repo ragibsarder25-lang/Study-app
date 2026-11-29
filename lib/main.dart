@@ -22,7 +22,6 @@ class Boot extends StatefulWidget {
 
 class _BootState extends State<Boot> {
   bool ready = false;
-  String step = 'Starting…';
   String? fatal;
 
   @override
@@ -32,10 +31,10 @@ class _BootState extends State<Boot> {
   }
 
   Future<void> _run() async {
-    // Essential: without the database nothing works.
+    // Essential: without the database nothing works. No label is shown for any
+    // step below — just a plain spinner — so nothing like "Daily reminders…"
+    // ever appears on screen while the app starts.
     try {
-      step = 'Opening database…';
-      if (mounted) setState(() {});
       await AppDb.init().timeout(const Duration(seconds: 20));
     } catch (e, st) {
       if (mounted) setState(() => fatal = 'Database failed to open:\n$e\n\n$st');
@@ -54,10 +53,7 @@ class _BootState extends State<Boot> {
     };
     final errors = <String>[];
     for (final e in steps.entries) {
-      try {
-        step = '${e.key}…';
-        if (mounted) setState(() {});
-        await e.value().timeout(const Duration(seconds: 6));
+      try {        await e.value().timeout(const Duration(seconds: 6));
       } catch (err) {
         errors.add('${e.key}: $err');
       }
@@ -79,11 +75,7 @@ class _BootState extends State<Boot> {
               padding: const EdgeInsets.all(24),
               child: fatal != null
                   ? SingleChildScrollView(child: SelectableText(fatal!, style: const TextStyle(fontSize: 12)))
-                  : Column(mainAxisSize: MainAxisSize.min, children: [
-                      const CircularProgressIndicator(),
-                      const SizedBox(height: 16),
-                      Text(step, style: const TextStyle(color: Colors.white54)),
-                    ]),
+                  : const CircularProgressIndicator(),
             ),
           ),
         ),
@@ -117,8 +109,7 @@ class RecursiveStudyApp extends StatelessWidget {
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
   @override
-  State<HomePage> createState() => _HomePageState();
-}
+  State<HomePage> createState() => _HomePageState();}
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int tab = 0;
