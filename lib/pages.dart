@@ -29,6 +29,7 @@ class _DashboardState extends State<Dashboard> {
   Stats stats = Stats();
   Timer? tick;
   bool loading = false;
+  String _loadedDay = '';
 
   @override
   void initState() {
@@ -47,11 +48,12 @@ class _DashboardState extends State<Dashboard> {
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     final now = DateTime.now();
     final finished = active.any((a) => a.running && a.leftMs() <= 0);
-    final due = upcoming.isNotEmpty && !DateTime.parse(upcoming.first['nextRevision'] as String).isAfter(now);
+    // A revision is due for the whole calendar day, so reload when the day changes (midnight).
+    final newDay = _loadedDay.isNotEmpty && _loadedDay != dayKey(now);
     if (finished) {
       await TimerStore.sweep();
       await load();
-    } else if (due) {
+    } else if (newDay) {
       await load();
     } else {
       setState(() {});
@@ -63,17 +65,19 @@ class _DashboardState extends State<Dashboard> {
     loading = true;
     try {
       final now = DateTime.now();
-      final nowS = now.toIso8601String();
+      _loadedDay = dayKey(now);
+      // Due for the whole day: a revision set for 9 PM tomorrow shows from 12:00 AM tomorrow.
+      final nowS = DateTime(now.year, now.month, now.day + 1).toIso8601String();
       const base = "SELECT t.*, s.name subject FROM topics t JOIN subjects s ON s.id=t.subjectId";
       revisions = await AppDb.db.rawQuery(
-          "$base WHERE t.nextRevision IS NOT NULL AND t.nextRevision <= ? AND COALESCE(t.daily,0)=0 AND COALESCE(t.finished,0)=0 ORDER BY t.nextRevision",
+          "$base WHERE t.nextRevision IS NOT NULL AND t.nextRevision < ? AND COALESCE(t.daily,0)=0 AND COALESCE(t.finished,0)=0 ORDER BY t.nextRevision",
           [nowS]);
       practice = await AppDb.db.rawQuery(
-          "$base WHERE t.nextRevision IS NOT NULL AND t.nextRevision <= ? AND COALESCE(t.daily,0)=1 AND COALESCE(t.finished,0)=0 ORDER BY s.name, t.title",
+          "$base WHERE t.nextRevision IS NOT NULL AND t.nextRevision < ? AND COALESCE(t.daily,0)=1 AND COALESCE(t.finished,0)=0 ORDER BY s.name, t.title",
           [nowS]);
       pendingRate = (await Plan.pending()).length;
       newTopics = await AppDb.db.rawQuery("$base WHERE t.completedAt IS NULL ORDER BY t.createdAt");
-      upcoming = await AppDb.db.rawQuery("$base WHERE t.nextRevision IS NOT NULL AND t.nextRevision > ? ORDER BY t.nextRevision LIMIT 3", [nowS]);
+      upcoming = await AppDb.db.rawQuery("$base WHERE t.nextRevision IS NOT NULL AND t.nextRevision >= ? ORDER BY t.nextRevision LIMIT 3", [nowS]);
       final rated = await Plan.latestRatings();
       studyR = await Plan.studyRatings();
       insights = await Plan.insights();
