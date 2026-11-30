@@ -494,10 +494,16 @@ class AppDb {
         await db.execute('''CREATE TABLE sessions(
           id INTEGER PRIMARY KEY AUTOINCREMENT, topicId INTEGER, kind TEXT NOT NULL,
           minutes INTEGER NOT NULL, startedAt TEXT NOT NULL, completed INTEGER DEFAULT 0,
-          rating INTEGER
+          rating INTEGER, due TEXT, rcb INTEGER
         )''');
       },
     );
+    // finalize() writes sessions.due / sessions.rcb. If they were missing the insert would fail and the
+    // next revision would never be scheduled, so make sure they exist on every start.
+    try {
+      await _addCol(db, 'sessions', 'due', 'TEXT');
+      await _addCol(db, 'sessions', 'rcb', 'INTEGER');
+    } catch (_) {}
   }
 
   static Future<void> setRating(int sessionId, int rating) async {
