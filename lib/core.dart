@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:timezone/data/latest.dart' as tzdata;
 import 'extra.dart';
+import 'nest.dart';
 
 class C {
   static const bg = Color(0xFF0B0B0D);
@@ -476,12 +477,15 @@ class AppDb {
   static Future<void> init() async {
     db = await openDatabase(
       p.join(await getDatabasesPath(), 'recursive_study.db'),
-      version: 6, // 6: adds topics.noreview
+      version: 7, // 7: adds topics.parentId / priority / folded
       onUpgrade: (db, oldV, newV) async {
         await _addCol(db, 'topics', 'daily', 'INTEGER DEFAULT 0');
         await _addCol(db, 'topics', 'finished', 'INTEGER DEFAULT 0');
         await _addCol(db, 'topics', 'noreview', 'INTEGER DEFAULT 0');
         await _addCol(db, 'sessions', 'rating', 'INTEGER');
+        await _addCol(db, 'topics', 'parentId', 'INTEGER');
+        await _addCol(db, 'topics', 'priority', 'INTEGER DEFAULT 2');
+        await _addCol(db, 'topics', 'folded', 'INTEGER DEFAULT 0');
       },
       onCreate: (db, v) async {
         await db.execute('CREATE TABLE subjects(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
@@ -489,7 +493,8 @@ class AppDb {
           id INTEGER PRIMARY KEY AUTOINCREMENT, subjectId INTEGER NOT NULL,
           title TEXT NOT NULL, notes TEXT DEFAULT '', createdAt TEXT NOT NULL,
           completedAt TEXT, revisionCount INTEGER DEFAULT 0, nextRevision TEXT,
-          daily INTEGER DEFAULT 0, finished INTEGER DEFAULT 0, noreview INTEGER DEFAULT 0
+          daily INTEGER DEFAULT 0, finished INTEGER DEFAULT 0, noreview INTEGER DEFAULT 0,
+          parentId INTEGER, priority INTEGER DEFAULT 2, folded INTEGER DEFAULT 0
         )''');
         await db.execute('''CREATE TABLE sessions(
           id INTEGER PRIMARY KEY AUTOINCREMENT, topicId INTEGER, kind TEXT NOT NULL,
@@ -513,7 +518,7 @@ class AppDb {
   // Fully finished: leaves every schedule and list, shown only in Review -> Finished.
   static Future<void> markFinished(int id) async {
     await db.rawUpdate(
-        "UPDATE topics SET finished=1, nextRevision=NULL, completedAt=COALESCE(completedAt, ?) WHERE id=?",
+        "UPDATE topics SET finished=1, folded=0, nextRevision=NULL, completedAt=COALESCE(completedAt, ?) WHERE id=?",
         [DateTime.now().toIso8601String(), id]);
     await Notifier.cancelRevision(id);
   }
@@ -524,6 +529,7 @@ class AppDb {
         'topics',
         {
           'finished': 0,
+          'folded': 0,
           'revisionCount': 0,
           'nextRevision': DateTime(n.year, n.month, n.day + 1).toIso8601String(),
         },
@@ -533,11 +539,15 @@ class AppDb {
   }
 
   static Future<void> deleteTopic(int id) async {
+    final row = await db.query('topics', columns: ['parentId'], where: 'id=?', whereArgs: [id]);
+    final parentId = row.isEmpty ? null : (row.first['parentId'] as num?)?.toInt();
+    await Nest.release(id);
     await db.transaction((txn) async {
       await txn.delete('sessions', where: 'topicId=?', whereArgs: [id]);
       await txn.delete('topics', where: 'id=?', whereArgs: [id]);
     });
     await Notifier.cancelRevision(id);
+    await Nest.tidy(parentId);
   }
 
   static Future<void> deleteSubject(int id) async {
