@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import 'package:sqflite/sqflite.dart';
 import 'core.dart';
 import 'jobs_page.dart';
+import 'nest.dart';
 import 'plan_ui.dart';
 import 'planner.dart';
 import 'timer_page.dart';
@@ -23,6 +24,7 @@ class _DashboardState extends State<Dashboard> {
   List<Map<String, dynamic>> revisions = [], newTopics = [], upcoming = [], friday = [], jobDates = [], practice = [];
   Map<int, int> studyR = {};
   Map<int, TopicInsight> insights = {};
+  Map<int, Merged> merged = {};
   int pendingRate = 0, backlog = 0, dueTotal = 0, capLeft = 0;
   bool overCap = false, showAll = false;
   List<ActiveTimer> active = [];
@@ -68,7 +70,8 @@ class _DashboardState extends State<Dashboard> {
       _loadedDay = dayKey(now);
       // Due for the whole day: a revision set for 9 PM tomorrow shows from 12:00 AM tomorrow.
       final nowS = DateTime(now.year, now.month, now.day + 1).toIso8601String();
-      const base = "SELECT t.*, s.name subject FROM topics t JOIN subjects s ON s.id=t.subjectId";
+      const base = "SELECT t.*, s.name subject, (SELECT p.title FROM topics p WHERE p.id=t.parentId) parentTitle "
+          "FROM topics t JOIN subjects s ON s.id=t.subjectId";
       revisions = await AppDb.db.rawQuery(
           "$base WHERE t.nextRevision IS NOT NULL AND t.nextRevision < ? AND COALESCE(t.daily,0)=0 AND COALESCE(t.finished,0)=0 ORDER BY t.nextRevision",
           [nowS]);
@@ -76,16 +79,18 @@ class _DashboardState extends State<Dashboard> {
           "$base WHERE t.nextRevision IS NOT NULL AND t.nextRevision < ? AND COALESCE(t.daily,0)=1 AND COALESCE(t.finished,0)=0 ORDER BY s.name, t.title",
           [nowS]);
       pendingRate = (await Plan.pending()).length;
-      newTopics = await AppDb.db.rawQuery("$base WHERE t.completedAt IS NULL ORDER BY t.createdAt");
+      newTopics = await AppDb.db.rawQuery("$base WHERE t.completedAt IS NULL AND NOT ${Nest.emptyHolder} ORDER BY COALESCE(t.priority,2), t.createdAt");
       upcoming = await AppDb.db.rawQuery("$base WHERE t.nextRevision IS NOT NULL AND t.nextRevision >= ? ORDER BY t.nextRevision LIMIT 3", [nowS]);
       final rated = await Plan.latestRatings();
       studyR = await Plan.studyRatings();
       insights = await Plan.insights();
+      merged = Nest.summarize(await AppDb.db.query('topics'), rated);
+      int level(Map<String, dynamic> t) => merged[t['id'] as int]?.priority ?? 2;
       double prio(Map<String, dynamic> t) => insights[t['id'] as int]?.priority ?? 0;
       // Friday = review of the previous 6 days (everything studied or revised since last Saturday), hardest first.
       friday = (now.weekday == DateTime.friday && Prefs.fridayReview)
           ? await AppDb.db.rawQuery(
-              "$base WHERE t.completedAt IS NOT NULL AND COALESCE(t.finished,0)=0 "
+              "$base WHERE t.completedAt IS NOT NULL AND COALESCE(t.finished,0)=0 AND COALESCE(t.folded,0)=0 "
               "AND NOT (COALESCE(t.daily,0)=1 AND COALESCE(t.noreview,0)=1) "
               "AND t.id IN (SELECT topicId FROM sessions WHERE completed=1 AND kind IN ('new','revision') "
               "AND substr(startedAt,1,10)>=? AND substr(startedAt,1,10)<?) "
@@ -115,8 +120,10 @@ class _DashboardState extends State<Dashboard> {
       practice = practice.where((t) => !busy(t, 'revision')).toList();
       newTopics = newTopics.where((t) => !busy(t, 'new')).toList();
       friday = friday.where((t) => !busy(t, 'friday')).toList();
-      // Priority: longest overdue and repeatedly-hard topics first (see Plan.priority).
+      // Your priority first (High, Medium, Low), then longest overdue and repeatedly hard (see Plan.priority).
       revisions.sort((a, b) {
+        final l = level(a).compareTo(level(b));
+        if (l != 0) return l;
         final c = prio(b).compareTo(prio(a));
         return c != 0 ? c : '${a['nextRevision']}'.compareTo('${b['nextRevision']}');
       });
@@ -389,6 +396,11 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Widget _tile(Map<String, dynamic> t, String kind) {
+    final m = merged[t['id'] as int];
+    final parentTitle = t['parentTitle'] as String?;
+    final extra = '${parentTitle == null ? '' : '$parentTitle  ·  '}'
+        '${priorityNames[m?.priority ?? 2]} priority'
+        '${(m?.count ?? 0) > 0 ? '  ·  ${m!.count} merged${m.stars == null ? '' : '  ·  ★${m.stars!.toStringAsFixed(1)}'}' : ''}';
     String sub;
     Color color;
     IconData icon;
@@ -420,6 +432,8 @@ class _DashboardState extends State<Dashboard> {
             Text(t['title'] as String, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             const SizedBox(height: 3),
             Text('${kindLabel(kind)}  ·  $sub${((t['daily'] as num?)?.toInt() ?? 0) == 1 ? '  ·  Daily' : ''}', style: const TextStyle(color: Colors.grey, fontSize: 13)),
+            const SizedBox(height: 3),
+            Text(extra, style: const TextStyle(color: Colors.white54, fontSize: 12)),
             if (((t['notes'] as String?) ?? '').trim().isNotEmpty) ...[
               const SizedBox(height: 6),
               Text(((t['notes'] as String?) ?? '').trim(),
@@ -462,7 +476,9 @@ class _DashboardState extends State<Dashboard> {
     widget.onChanged();
   }
 }// ───────────────────────── Subjects ─────────────────────────
-Future<bool> topicDialog(BuildContext context, {required int subjectId, Map<String, dynamic>? topic}) async {
+Future<bool> topicDialog(BuildContext context,
+    {required int subjectId, int? parentId, Map<String, dynamic>? topic}) async {
+  var priority = topic == null ? 2 : priorityOf(topic);
   final title = TextEditingController(text: (topic?['title'] ?? '') as String);
   final notes = TextEditingController(text: (topic?['notes'] ?? '') as String);
   var changed = false;
@@ -490,6 +506,13 @@ Future<bool> topicDialog(BuildContext context, {required int subjectId, Map<Stri
             maxLines: 4,
             textCapitalization: TextCapitalization.sentences,
             decoration: const InputDecoration(labelText: 'Notes (optional)')),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<int>(
+          value: priority,
+          decoration: const InputDecoration(labelText: 'Priority'),
+          items: [for (final e in priorityNames.entries) DropdownMenuItem(value: e.key, child: Text(e.value))],
+          onChanged: (v) => setD(() => priority = v ?? 2),
+        ),
         const SizedBox(height: 4),
         CheckboxListTile(
           contentPadding: EdgeInsets.zero,
@@ -538,6 +561,8 @@ Future<bool> topicDialog(BuildContext context, {required int subjectId, Map<Stri
               if (topic == null) {
                 await AppDb.db.insert('topics', {
                   'subjectId': subjectId,
+                  'parentId': parentId,
+                  'priority': priority,
                   'title': t,
                   'notes': notes.text.trim(),
                   'createdAt': DateTime.now().toIso8601String(),
@@ -545,8 +570,12 @@ Future<bool> topicDialog(BuildContext context, {required int subjectId, Map<Stri
                   'daily': daily ? 1 : 0,
                   'noreview': (daily && noRev) ? 1 : 0
                 });
+                // A parent with a new, unlearned sub-topic is no longer fully mastered.
+                if (parentId != null) await Nest.bringBack(parentId);
               } else {
+                if (daily) await Nest.bringBack(topic['id'] as int);
                 final upd = <String, Object?>{
+                  'priority': priority,
                   'title': t,
                   'notes': notes.text.trim(),
                   'daily': daily ? 1 : 0,
@@ -726,13 +755,19 @@ class _SubjectsPageState extends State<SubjectsPage> {
 
 class TopicList extends StatefulWidget {
   final Map<String, dynamic> subject;
-  const TopicList({super.key, required this.subject});
+  final Map<String, dynamic>? parent; // null = top level of the subject
+  const TopicList({super.key, required this.subject, this.parent});
   @override
   State<TopicList> createState() => _TopicListState();
 }
 
 class _TopicListState extends State<TopicList> {
-  List<Map<String, dynamic>> topics = [];
+  List<Map<String, dynamic>> all = [], topics = [];
+  Map<int, Merged> merged = {};
+
+  int get subjectId => widget.subject['id'] as int;
+  int? get parentId => widget.parent?['id'] as int?;
+
   @override
   void initState() {
     super.initState();
@@ -740,15 +775,23 @@ class _TopicListState extends State<TopicList> {
   }
 
   Future<void> load() async {
-    topics = await AppDb.db.query('topics', where: 'subjectId=?', whereArgs: [widget.subject['id']], orderBy: 'createdAt DESC');
+    all = await AppDb.db.query('topics', where: 'subjectId=?', whereArgs: [subjectId], orderBy: 'createdAt DESC');
+    merged = Nest.summarize(all, await Plan.latestRatings());
+    topics = all.where((t) => t['parentId'] == parentId).toList()
+      ..sort((a, b) => priorityOf(a).compareTo(priorityOf(b)));
     if (mounted) setState(() {});
   }
 
+  List<Map<String, dynamic>> childrenOf(int id) => all.where((t) => t['parentId'] == id).toList();
+
   String status(Map<String, dynamic> t) {
     if (flagOf(t, 'finished')) return 'Fully finished';
+    if (flagOf(t, 'folded')) return 'Merged into ${widget.parent?['title'] ?? 'parent'}';
     final next = t['nextRevision'] as String?;
     if (next == null) {
-      if (t['completedAt'] == null) return 'Not studied yet';
+      if (t['completedAt'] == null) {
+        return childrenOf(t['id'] as int).isEmpty ? 'Not studied yet' : 'Nothing merged yet';
+      }
       return Plan.noReviewDaily(t) ? 'Studied · no daily review' : 'Studied';
     }
     final d = daysFromToday(DateTime.parse(next));
@@ -757,56 +800,134 @@ class _TopicListState extends State<TopicList> {
     return 'Next revision: ${DateFormat('MMM d').format(DateTime.parse(next))}';
   }
 
+  Future<void> add(int? under) async {
+    if (await topicDialog(context, subjectId: subjectId, parentId: under)) await load();
+  }
+
+  Future<void> edit(Map<String, dynamic> t) async {
+    if (await topicDialog(context, subjectId: subjectId, topic: t)) await load();
+  }
+
+  Future<void> openTopic(Map<String, dynamic> t) async {
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => TopicList(subject: widget.subject, parent: t)));
+    await load();
+  }
+
+  Future<void> move(Map<String, dynamic> t) async {
+    final id = t['id'] as int;
+    final parents = {for (final r in all) r['id'] as int: r['parentId'] as int?};
+    String path(int x) {
+      final names = <String>[];
+      int? cur = x;
+      final seen = <int>{};
+      while (cur != null && seen.add(cur)) {
+        final c = cur;
+        names.insert(0, '${all.firstWhere((r) => r['id'] == c)['title']}');
+        cur = parents[c];
+      }
+      return names.join(' › ');
+    }
+
+    // -1 = top level of the subject; null = dialog dismissed
+    final choice = await showDialog<int>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: Text('Move "${t['title']}" under'),
+        children: [
+          if (t['parentId'] != null)
+            SimpleDialogOption(
+                onPressed: () => Navigator.pop(ctx, -1), child: Text('${widget.subject['name']} (top level)')),
+          for (final r in all)
+            if (!Nest.isInside(parents, r['id'] as int, id) && r['id'] != t['parentId'])
+              SimpleDialogOption(
+                  onPressed: () => Navigator.pop(ctx, r['id'] as int), child: Text(path(r['id'] as int))),
+        ],
+      ),
+    );
+    if (choice == null) return;
+    await Nest.move(id, choice == -1 ? null : choice);
+    await load();
+  }
+
+  Future<void> menu(Map<String, dynamic> t) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(leading: const Icon(Icons.add), title: const Text('Add sub-topic'), onTap: () => Navigator.pop(ctx, 'add')),
+          ListTile(leading: const Icon(Icons.folder_open), title: const Text('Open sub-topics'), onTap: () => Navigator.pop(ctx, 'open')),
+          ListTile(leading: const Icon(Icons.drive_file_move_outlined), title: const Text('Move'), onTap: () => Navigator.pop(ctx, 'move')),
+          ListTile(leading: const Icon(Icons.edit_outlined), title: const Text('Edit'), onTap: () => Navigator.pop(ctx, 'edit')),
+          if (flagOf(t, 'folded'))
+            ListTile(leading: const Icon(Icons.undo), title: const Text('Bring back to revision'), onTap: () => Navigator.pop(ctx, 'back')),
+        ]),
+      ),
+    );
+    if (!mounted) return;
+    if (choice == 'add') {
+      await add(t['id'] as int);
+    } else if (choice == 'open') {
+      await openTopic(t);
+    } else if (choice == 'move') {
+      await move(t);
+    } else if (choice == 'edit') {
+      await edit(t);
+    } else if (choice == 'back') {
+      await Nest.bringBack(t['id'] as int);
+      await load();
+    }
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: Text(widget.subject['name'] as String)),
-        floatingActionButton: FloatingActionButton(
-          onPressed: () async {
-            if (await topicDialog(context, subjectId: widget.subject['id'] as int)) await load();
-          },
-          child: const Icon(Icons.add),
-        ),
+        appBar: AppBar(title: Text('${widget.parent?['title'] ?? widget.subject['name']}')),
+        floatingActionButton: FloatingActionButton(onPressed: () => add(parentId), child: const Icon(Icons.add)),
         body: ListView.builder(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 90),
           itemCount: topics.isEmpty ? 1 : topics.length,
           itemBuilder: (_, i) {
             if (topics.isEmpty) return const EmptyState(Icons.library_add_outlined, 'No topics yet. Tap + to add one.');
             final t = topics[i];
+            final id = t['id'] as int;
             final next = t['nextRevision'] as String?;
             final overdue = next != null && daysFromToday(DateTime.parse(next)) <= 0;
             final notes = (t['notes'] as String?) ?? '';
-            final rc = (t['revisionCount'] as int?) ?? 0;
             final fin = flagOf(t, 'finished');
+            final done = fin || flagOf(t, 'folded');
+            final kids = childrenOf(id);
+            final m = merged[id];
             return Panel(
-              onTap: () async {
-                if (await topicDialog(context, subjectId: widget.subject['id'] as int, topic: t)) await load();
-              },
+              onTap: () => kids.isEmpty ? edit(t) : openTopic(t),
+              onLongPress: () => menu(t),
               child: Row(children: [
                 IconBadge(
-                    fin
+                    done
                         ? Icons.verified_outlined
-                        : (next == null
-                            ? (t['completedAt'] == null ? Icons.fiber_new_outlined : Icons.check_circle_outline)
-                            : (overdue ? Icons.refresh_rounded : Icons.check_circle_outline)),
-                    fin ? C.green : (next == null ? (t['completedAt'] == null ? C.accent : C.green) : (overdue ? C.orange : C.green))),
+                        : (overdue
+                            ? Icons.refresh_rounded
+                            : (kids.isNotEmpty
+                                ? Icons.folder_outlined
+                                : (t['completedAt'] == null ? Icons.fiber_new_outlined : Icons.check_circle_outline))),
+                    done ? C.green : (overdue ? C.orange : (t['completedAt'] == null ? C.accent : C.green))),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                     Text(t['title'] as String, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
                     const SizedBox(height: 3),
                     Text(status(t), style: const TextStyle(color: Colors.grey, fontSize: 13)),
+                    const SizedBox(height: 3),
+                    Text(
+                        '${priorityNames[m?.priority ?? 2]} priority'
+                        '${kids.isEmpty ? '' : '  ·  ${m?.count ?? 0}/${kids.length} merged'}'
+                        '${m?.stars == null ? '' : '  ·  ★${m!.stars!.toStringAsFixed(1)}'}',
+                        style: const TextStyle(color: Colors.white54, fontSize: 12)),
                     if (notes.isNotEmpty) ...[
                       const SizedBox(height: 4),
                       Text(notes, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white54, fontSize: 12)),
                     ],
                   ]),
                 ),
-                if (next != null || fin || Plan.noReviewDaily(t))
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                    decoration: BoxDecoration(color: Colors.white.withOpacity(0.08), borderRadius: BorderRadius.circular(10)),
-                    child: Text(fin ? 'Done' : (Plan.noReviewDaily(t) ? 'No review' : (flagOf(t, 'daily') ? 'Daily' : 'R$rc')), style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
-                  ),
+                IconButton(icon: const Icon(Icons.more_vert), onPressed: () => menu(t)),
               ]),
             );
           },
