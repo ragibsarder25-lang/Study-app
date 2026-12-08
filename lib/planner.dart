@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'core.dart';
+import 'nest.dart';
 
 class DayLoad {
   final DateTime day;
@@ -242,10 +243,16 @@ class Plan {
       t['completedAt'] != null &&
       !flagOf(t, 'daily') &&
       t['nextRevision'] == null &&
-      !flagOf(t, 'finished');
+      !flagOf(t, 'finished') &&
+      !flagOf(t, 'folded');
 
   /// Saves a rating and re-plans the topic from it (only if it is the topic's latest session).
   static Future<void> rate(int sid, int stars) async {
+    await _rate(sid, stars);
+    await Nest.onRated(sid); // merge a mastered sub-topic into its parent, or bring it back
+  }
+
+  static Future<void> _rate(int sid, int stars) async {
     final db = AppDb.db;
     await db.update('sessions', {'rating': stars}, where: 'id=?', whereArgs: [sid]);
     await Notifier.cancel(_pid(sid));
@@ -366,7 +373,8 @@ class Plan {
     final n = horizon;
     final out = [for (var i = 0; i < n; i++) DayLoad(DateTime(now.year, now.month, now.day + i))];
     final topics = await db.rawQuery(
-        "SELECT id, completedAt, nextRevision, revisionCount, daily FROM topics WHERE COALESCE(finished,0)=0 ORDER BY createdAt, id");
+        "SELECT id, completedAt, nextRevision, revisionCount, daily FROM topics t WHERE COALESCE(finished,0)=0 AND COALESCE(folded,0)=0 "
+        "AND NOT ${Nest.emptyHolder} ORDER BY createdAt, id");
     final hist = await db.rawQuery(
         "SELECT topicId, kind, rating FROM sessions WHERE completed=1 AND rating IS NOT NULL ORDER BY startedAt, id");
     final byT = <int, List<Map<String, Object?>>>{};
